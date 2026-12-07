@@ -68,7 +68,12 @@ const CREATE_TRANSACTION = `
   }
 `;
 
-async function graphql(query, variables = {}) {
+let activeAccountsController = null;
+let accountsRequestSeq = 0;
+let activeSeriesController = null;
+let seriesRequestSeq = 0;
+
+async function graphql(query, variables = {}, { signal } = {}) {
   const response = await fetch("/graphql", {
     method: "POST",
     headers: {
@@ -76,6 +81,7 @@ async function graphql(query, variables = {}) {
       Authorization: `Bearer ${elements.token.value}`,
     },
     body: JSON.stringify({ query, variables }),
+    signal,
   });
   const payload = await response.json();
   if (!response.ok || payload.errors) {
@@ -97,10 +103,20 @@ function formatMoney(value) {
 }
 
 async function loadAccounts() {
+  activeSeriesController?.abort();
+  activeSeriesController = null;
+  seriesRequestSeq += 1;
+
+  activeAccountsController?.abort();
+  const controller = new AbortController();
+  activeAccountsController = controller;
+  const requestId = ++accountsRequestSeq;
+
   setStatus("Cargando cuentas…");
   elements.account.innerHTML = "";
   try {
-    const data = await graphql(ACCOUNTS_QUERY);
+    const data = await graphql(ACCOUNTS_QUERY, {}, { signal: controller.signal });
+    if (controller.signal.aborted || requestId !== accountsRequestSeq) return;
     for (const account of data.accounts) {
       const option = document.createElement("option");
       option.value = account.id;
@@ -109,17 +125,30 @@ async function loadAccounts() {
     }
     if (data.accounts.length === 0) {
       setStatus("La sesión no tiene cuentas disponibles.");
+      clearDashboard();
       return;
     }
     await loadSeries();
   } catch (error) {
+    if (error.name === "AbortError" || controller.signal.aborted || requestId !== accountsRequestSeq) {
+      return;
+    }
     setStatus(error.message, true);
     clearDashboard();
+  } finally {
+    if (activeAccountsController === controller) {
+      activeAccountsController = null;
+    }
   }
 }
 
 async function loadSeries() {
   if (!elements.account.value) return;
+  activeSeriesController?.abort();
+  const controller = new AbortController();
+  activeSeriesController = controller;
+  const requestId = ++seriesRequestSeq;
+
   const requestedAccount = elements.account.value;
   const requestedFrom = elements.fromDate.value;
   const requestedTo = elements.toDate.value;
@@ -127,22 +156,32 @@ async function loadSeries() {
 
   setStatus(`Consultando ${requestedFrom} a ${requestedTo}…`);
   try {
-    const data = await graphql(SERIES_QUERY, {
-      accountId: requestedAccount,
-      fromDate: requestedFrom,
-      toDate: requestedTo,
-      delayMs,
-    });
+    const data = await graphql(
+      SERIES_QUERY,
+      {
+        accountId: requestedAccount,
+        fromDate: requestedFrom,
+        toDate: requestedTo,
+        delayMs,
+      },
+      { signal: controller.signal },
+    );
 
-    // TODO EXAMEN 4 — RESPUESTAS FUERA DE ORDEN
-    // Si una petición lenta termina después que otra más reciente, este código
-    // pinta datos obsoletos. Implementa una estrategia y explica en README.md
-    // por qué elegiste AbortController, un número de secuencia u otra opción.
+    if (controller.signal.aborted || requestId !== seriesRequestSeq) {
+      return;
+    }
     renderSeries(data.accountFinancialSeries);
     setStatus(`Actualizado: ${data.accountFinancialSeries.accountName}.`);
   } catch (error) {
+    if (error.name === "AbortError" || controller.signal.aborted || requestId !== seriesRequestSeq) {
+      return;
+    }
     setStatus(error.message, true);
     clearDashboard();
+  } finally {
+    if (activeSeriesController === controller) {
+      activeSeriesController = null;
+    }
   }
 }
 
